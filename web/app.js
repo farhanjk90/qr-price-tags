@@ -57,8 +57,34 @@ async function decrypt(blob, k = key) {
 }
 
 // ---------------------------------------------------------------- server
+// "This phone only" mode: same API, stored in this phone's storage (still encrypted).
+async function localApi(path, opts, tok) {
+  const db = JSON.parse(localStorage.getItem('localdb') || '{}');
+  const save = () => localStorage.setItem('localdb', JSON.stringify(db));
+  const fail = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
+  const method = (opts.method || 'GET').toUpperCase(), body = opts.body ? JSON.parse(opts.body) : {};
+  const now = new Date().toISOString().slice(0, 19) + 'Z';
+  const stored = localStorage.getItem('localToken');
+  if (path === '/api/login') {
+    if (!stored) { localStorage.setItem('localToken', tok); return {ok: true, new_shop: true}; }
+    if (stored !== tok) fail(401, 'Wrong passcode'); return {ok: true, new_shop: false};
+  }
+  if (stored !== tok) fail(401, 'Wrong passcode');
+  if (path === '/api/tags') return Object.entries(db).map(([id, v]) => ({id, ...v})).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  if (path === '/api/change-passcode') {
+    localStorage.setItem('localToken', body.token);
+    for (const t of body.tags) if (db[t.id]) { db[t.id].data = t.data; db[t.id].updated_at = now; }
+    save(); return {ok: true};
+  }
+  const id = path.split('/').pop().toUpperCase();
+  if (method === 'GET') { if (!db[id]) fail(404, 'Tag not found'); return {id, ...db[id]}; }
+  if (method === 'PUT') { db[id] = {data: body.data, updated_at: now}; save(); return {ok: true, updated_at: now}; }
+  if (method === 'DELETE') { delete db[id]; save(); return {ok: true}; }
+  fail(400, 'Bad request');
+}
 async function api(path, opts = {}, tok = token, base = serverUrl()) {
   if (!base) throw new Error('No server address set (Settings).');
+  if (base === 'local') return localApi(path, opts, tok);
   let res;
   try {
     res = await fetch(base + path, {...opts, headers: {'Content-Type': 'application/json', 'X-Shop-Token': tok}});
@@ -150,11 +176,14 @@ function viewSetup() {
     </div>
     <label>Passcode</label><input id="p1" type="password" autocomplete="new-password">
     <label>Type it again</label><input id="p2" type="password" autocomplete="new-password">
-    <p><button class="btn full" id="go">Continue</button></p><p id="msg" class="small center"></p>`;
+    <p><button class="btn full" id="go">Continue</button></p>
+    <p><button class="btn grey full" id="local">No server yet? Use on this phone only</button></p>
+    <p id="msg" class="small center"></p>`;
+  document.getElementById('local').onclick = () => { document.getElementById('srv').value = 'local'; document.getElementById('go').click(); };
   document.getElementById('go').onclick = async () => {
     const a = document.getElementById('p1').value, b = document.getElementById('p2').value;
     let s = document.getElementById('srv').value.trim();
-    if (s && !/^https?:\/\//i.test(s)) s = 'https://' + s;
+    if (s && s !== 'local' && !/^https?:\/\//i.test(s)) s = 'https://' + s;
     s = s.replace(/\/+$/, '');
     if (!s) return toast('Enter the server address');
     if (a.length < 6) return toast('Use at least 6 characters');
@@ -388,7 +417,10 @@ function viewSettings() {
         <label>Type it again</label><input id="n2" type="password">
         <p class="small muted">All tags are re-locked with the new passcode. Printed QRs keep working. Staff must enter the new passcode.</p>
         <p><button class="btn full" id="doChg">Change passcode</button></p></div></div>
-    <div class="card small muted">Server: ${esc(serverUrl())}</div>
+    <div class="card small"><span class="muted">${serverUrl() === 'local' ? 'Mode: this phone only' : 'Server: ' + esc(serverUrl())}</span>
+      <label>Switch to server</label><input id="srv2" type="url" placeholder="https://…vercel.app">
+      <p class="small muted">Your tags on this phone are copied to the server, and their QRs stay the same.</p>
+      <p><button class="btn ghost full" id="mv">Connect</button></p></div>
     <p><button class="btn grey full" id="out">Remove passcode from this phone</button></p>`;
   const $ = id => document.getElementById(id);
   $('nm').onchange = e => localStorage.setItem('nameOnTag', e.target.checked ? '1' : '0');
@@ -407,6 +439,17 @@ function viewSettings() {
       localStorage.setItem('pass', a); ({key, token} = k);
       toast('Passcode changed. Tell your staff the new one.'); viewSettings();
     } catch (e) { toast(e.message); $('doChg').disabled = false; }
+  };
+  $('mv').onclick = async () => {
+    let s2 = $('srv2').value.trim(); if (!s2) return toast('Enter the server address');
+    if (!/^https?:\/\//i.test(s2)) s2 = 'https://' + s2; s2 = s2.replace(/\/+$/, '');
+    $('mv').disabled = true;
+    try {
+      const rows = await api('/api/tags');
+      await api('/api/login', {method: 'POST'}, token, s2);
+      for (const r of rows) await api('/api/tags/' + r.id, {method: 'PUT', body: JSON.stringify({data: r.data})}, token, s2);
+      localStorage.setItem('server', s2); toast(`Connected. ${rows.length} tag(s) copied.`); viewSettings();
+    } catch (e) { toast(e.message); $('mv').disabled = false; }
   };
   $('out').onclick = () => {
     if (!confirm('Remove the passcode from this phone? You can type it again later.')) return;
