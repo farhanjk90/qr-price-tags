@@ -1,0 +1,8 @@
+{
+  "appId": "com.rtc.qrpricetags",
+  "appName": "QR Price Tags",
+  "webDir": "web",
+  "android": {
+    "allowMixedContent": false
+  }
+}
